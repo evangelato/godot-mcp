@@ -13,6 +13,7 @@ import pathlib
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import unittest
 
@@ -44,9 +45,11 @@ class BridgeTest(unittest.TestCase):
         port = free_port()
         full_env = os.environ.copy()
         full_env.update({"GODOT_MCP_PORT": str(port)}, **env)
+        self.log = os.path.join(tempfile.mkdtemp(), "godot.log")
+        self._logf = open(self.log, "w")
         self.proc = subprocess.Popen(
             [godot_bin(), "--headless", "--path", str(FIXTURE), "-s", str(BRIDGE)],
-            env=full_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=full_env, stdout=self._logf, stderr=subprocess.STDOUT,
         )
         self.addCleanup(self._stop)
         deadline = time.time() + 30
@@ -66,6 +69,7 @@ class BridgeTest(unittest.TestCase):
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait()
+        self._logf.close()
 
     def request(self, steps):
         self.sock.sendall((json.dumps(steps) + "\n").encode())
@@ -162,6 +166,19 @@ class BridgeTest(unittest.TestCase):
         self.request([{"do": "wait", "frames": 10}])
         info = self.request([{"do": "record_stop"}])["recording"]
         self.assertLessEqual(info["frames"], 12, "only the batch's frames were simulated")
+
+    def test_watches_skip_frames_without_a_scene(self):
+        self.launch()
+        self.request([
+            {"do": "watch", "name": "x", "expr": "get_node('Player').position.x"},
+            {"do": "record_start", "name": "sceneless"},
+            {"do": "eval", "expr": "get_tree().current_scene.free()"},
+            {"do": "wait", "frames": 10},
+            {"do": "record_stop"},
+        ])
+        with open(self.log) as f:
+            log = f.read()
+        self.assertNotIn("instance is null", log, "no error spam while there is no scene")
 
     def test_quit_works_in_step_mode(self):
         self.launch(GODOT_MCP_STEP_MODE="1")
