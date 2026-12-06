@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 dist/
 build/
+
+# Godot import cache for the test fixture
+tests/fixture/.godot/

@@ -31,12 +31,19 @@ extends SceneTree
 ##   {"do":"tree", "depth":3}                 scene tree dump in result "tree"
 ##   {"do":"sample_every", "frames":5}        telemetry stride (default 5)
 ##   {"do":"reset"}                           reload the scene fresh
+##   {"do":"step_mode", "on":true}            freeze the game between batches
 ##   {"do":"quit"}
+##
+## Step mode: the game only advances while a batch runs. Between batches the
+## SceneTree is paused (which also stops the physics server), so an agent can
+## think for as long as it likes without the world moving on. The bridge itself
+## keeps processing so it can receive the next batch.
 ##
 ## Environment:
 ##   GODOT_MCP_PORT    TCP port (default 7777)
 ##   GODOT_MCP_SCENE   scene to load (default: the project's main scene)
 ##   GODOT_MCP_PLAYER  node path of the "player" (default: first CharacterBody2D/3D)
+##   GODOT_MCP_STEP_MODE  1 = start in step mode (frozen until the first batch)
 
 func _initialize() -> void:
 	_load_autoloads()
@@ -106,11 +113,17 @@ class Bridge:
 	# name -> {"expr": Expression, "src": String, "last": Variant, "errored": bool}
 	var _watches: Dictionary = {}
 
+	var _step_mode := false
+	var _frozen := false  # true only while WE paused the tree (never unpause the game's own pause)
+
 	var _player: Node = null
 	var _player_env_path := ""
 	var _cam: Camera2D = null
 
 	func _ready() -> void:
+		# Keep serving the socket while the game is paused (ours or the game's).
+		process_mode = Node.PROCESS_MODE_ALWAYS
+		_step_mode = OS.get_environment("GODOT_MCP_STEP_MODE") not in ["", "0", "false"]
 		var port_env := OS.get_environment("GODOT_MCP_PORT")
 		if not port_env.is_empty():
 			port = int(port_env)
@@ -125,6 +138,8 @@ class Bridge:
 			get_tree().quit(1)
 			return
 		print("godot-mcp bridge listening on 127.0.0.1:%d" % port)
+		if _step_mode:
+			_set_frozen(true)
 
 	func _physics_process(_delta: float) -> void:
 		t += 1
@@ -229,12 +244,15 @@ class Bridge:
 			_finish()
 			return
 		_queue = steps
+		_set_frozen(false)
 		_executing = true
 		_samples.append(_sample())
 		_advance()
 
 	func _finish() -> void:
 		_executing = false
+		if _step_mode and _quit_at < 0:
+			_set_frozen(true)
 		var scene := get_tree().current_scene
 		var res := {
 			"status": "done",
@@ -242,6 +260,7 @@ class Bridge:
 			"project": str(ProjectSettings.get_setting("application/config/name", "")),
 			"project_dir": ProjectSettings.globalize_path("res://"),
 			"scene": scene.scene_file_path if scene != null else "",
+			"step_mode": _step_mode,
 			"player_node": str(get_tree().current_scene.get_path_to(_player)) if is_instance_valid(_player) else "",
 			"player": _sample(),
 			"events": _events,
@@ -304,6 +323,10 @@ class Bridge:
 					_tree_dump = _dump_tree(int(step.get("depth", 3)))
 				"sample_every":
 					_sample_every = maxi(1, int(step.get("frames", 5)))
+				"step_mode":
+					_step_mode = bool(step.get("on", true))
+					# Takes effect when this batch finishes; turning it off frees
+					# the game right away (it is already running for this batch).
 				"reset":
 					_do_reset()
 					# Behave as a short timed step so the fresh scene has run
@@ -312,8 +335,9 @@ class Bridge:
 					return
 				"quit":
 					_queue.clear()
-					_finish()
 					_quit_at = t + 3  # a few frames so the reply flushes before exit
+					_set_frozen(false)
+					_finish()
 					return
 				_:
 					_events.append({"t": t, "event": "error", "detail": "unknown step: " + str(step)})
@@ -422,6 +446,16 @@ class Bridge:
 		for watch_name in _watches:
 			_watches[watch_name]["last"] = "__unset__"
 		_ensure_player()
+
+	# ---- step mode ----
+
+	func _set_frozen(on: bool) -> void:
+		if on and not _frozen and not get_tree().paused:
+			get_tree().paused = true
+			_frozen = true
+		elif not on and _frozen:
+			get_tree().paused = false
+			_frozen = false
 
 	# ---- inputs ----
 
