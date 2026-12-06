@@ -31,6 +31,7 @@ Configuration (all optional, via env or argv[1] for the project dir):
     GODOT_MCP_PLAYER   player node path (default: first CharacterBody2D/3D)
     GODOT_MCP_NOTES    game-specific docs appended to the play_steps tool
                        description (controls, useful watch expressions, ...)
+    GODOT_MCP_STEP_MODE  1 = launch in step mode (game frozen between batches)
 """
 
 import base64
@@ -92,6 +93,13 @@ STEP_DOC = """Each step is an object; steps run in order, frame-accurately (60 p
   {"do":"tree", "depth":3}                   scene tree dump in result "tree"
   {"do":"sample_every", "frames":5}          telemetry sampling stride (default 5)
   {"do":"reset"}                             reload the scene fresh
+  {"do":"step_mode", "on":true}              freeze the game between batches (see below)
+
+Step mode: by default the game keeps running in real time between your batches,
+so anything that takes several tool calls (a swing, a chase) drifts while you
+think. With step mode on, the game only advances while a batch runs and is
+paused in between, so multi-call sequences stay continuous. Results report
+"step_mode". Turn it off before handing the window to a human player.
 
 The result JSON contains: "player" (final state: position, velocity, on-floor for
 CharacterBody nodes, plus all watches), "events" (step markers, watch changes),
@@ -175,6 +183,7 @@ TOOLS = [
             "properties": {
                 "headless": {"type": "boolean", "description": "Run without a window (no screenshots)."},
                 "fast_sim": {"type": "boolean", "description": "Fixed 60fps deltas decoupled from real time (runs as fast as possible). Implies deterministic frame pacing."},
+                "step_mode": {"type": "boolean", "description": "Freeze the game between batches so it only advances while a batch runs (also togglable later with a step_mode step)."},
             },
         },
     },
@@ -218,7 +227,7 @@ def _handshake():
         )
 
 
-def ensure_game(headless=None, fast_sim=False):
+def ensure_game(headless=None, fast_sim=False, step_mode=None):
     global _sock
     if _sock is not None:
         return "already running"
@@ -239,9 +248,12 @@ def ensure_game(headless=None, fast_sim=False):
         cmd += ["--fixed-fps", "60"]
     cmd += EXTRA_ARGS
     cmd += ["-s", str(BRIDGE_SCRIPT)]
+    env = os.environ.copy()
+    if step_mode is not None:
+        env["GODOT_MCP_STEP_MODE"] = "1" if step_mode else "0"
     subprocess.Popen(
         cmd,
-        stdout=logf, stderr=logf, start_new_session=True, env=os.environ.copy(),
+        stdout=logf, stderr=logf, start_new_session=True, env=env,
     )
     deadline = time.time() + 25
     while time.time() < deadline:
@@ -314,7 +326,8 @@ def tool_reset_level(_args):
 
 
 def tool_launch_game(args):
-    return [text(ensure_game(headless=args.get("headless"), fast_sim=bool(args.get("fast_sim"))))]
+    return [text(ensure_game(headless=args.get("headless"), fast_sim=bool(args.get("fast_sim")),
+                             step_mode=args.get("step_mode")))]
 
 
 def tool_quit_game(_args):

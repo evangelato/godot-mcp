@@ -1,0 +1,7 @@
+; Minimal project for tests/smoke_test.py.
+config_version=5
+
+[application]
+
+config/name="godot-mcp fixture"
+run/main_scene="res://main.tscn"

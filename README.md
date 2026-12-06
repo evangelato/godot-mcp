@@ -68,6 +68,17 @@ emits an event every time the value changes and includes it in every sample.
 The full step language is documented in the `play_steps` tool description and
 at the top of `bridge_main.gd`.
 
+## Tests
+
+`tests/test_smoke.py` launches the bridge headless against a tiny fixture
+project (`tests/fixture/`) and drives it over the TCP protocol:
+
+```
+python3 -m unittest discover -s tests -v
+```
+
+Needs a Godot 4 binary (same lookup as the server); skipped otherwise.
+
 ## How it works
 
 ```
@@ -89,6 +100,7 @@ scene, then runs a bridge node that executes step batches in
 | `GODOT_MCP_SCENE` | project main scene | Scene to load |
 | `GODOT_MCP_PLAYER` | first CharacterBody2D/3D | "Player" node for telemetry/camera/teleport |
 | `GODOT_MCP_NOTES` | — | Game-specific docs appended to `play_steps` |
+| `GODOT_MCP_STEP_MODE` | off | `1` = launch in step mode (frozen between batches) |
 
 ## Notes & caveats
 
@@ -100,6 +112,12 @@ scene, then runs a bridge node that executes step batches in
   regression batteries, soaks, and CI; use windowed for discovery and
   anything visual. `GODOT_MCP_HEADLESS=1` makes headless the default;
   `GODOT_MCP_EXTRA_ARGS` passes arbitrary extra Godot flags.
+- **Step mode** (`launch_game` with `step_mode: true`, or a
+  `{"do":"step_mode","on":true}` step): the game only advances while a batch
+  runs and is paused in between, so an agent can spread one continuous
+  sequence (a swing, a chase) over many tool calls without the world drifting
+  while it thinks. It uses `SceneTree.paused`, which also stops physics; the
+  bridge keeps serving. A pause the game set itself is left alone.
 - In 2D, a follow-camera is attached to the player unless the game already has
   a current camera. Screenshots are the previous rendered frame (~16 ms stale).
 - The server verifies the project identity of whatever is on the port, so two
