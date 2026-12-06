@@ -94,6 +94,8 @@ STEP_DOC = """Each step is an object; steps run in order, frame-accurately (60 p
   {"do":"sample_every", "frames":5}          telemetry sampling stride (default 5)
   {"do":"reset"}                             reload the scene fresh
   {"do":"step_mode", "on":true}              freeze the game between batches (see below)
+  {"do":"record_start", "name":"run1", "every":1} / {"do":"record_stop"}
+      continuous recording (see start_recording / stop_recording tools)
 
 Step mode: by default the game keeps running in real time between your batches,
 so anything that takes several tool calls (a swing, a chase) drifts while you
@@ -186,6 +188,30 @@ TOOLS = [
                 "step_mode": {"type": "boolean", "description": "Freeze the game between batches so it only advances while a batch runs (also togglable later with a step_mode step)."},
             },
         },
+    },
+    {
+        "name": "start_recording",
+        "description": "Start recording the running game to a JSONL file: player state, watch "
+        "values and held input actions every N frames, plus every raw key/gamepad press. It runs "
+        "continuously — between your batches too — so this is how to watch a HUMAN play: launch "
+        "windowed (the default) with step mode off, start recording, and let the user play in the "
+        "game window. The file is flushed as it goes, so it can be read mid-session. Add watches "
+        "first (play_steps watch step) for game-specific values like deaths or polarity.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "File name stem (default: timestamp)."},
+                "every": {"type": "integer", "description": "Sample every N physics frames (default 1)."},
+            },
+        },
+    },
+    {
+        "name": "stop_recording",
+        "description": "Stop the recording and get a summary: file path, seconds recorded, time "
+        "spent per scene, seconds each input action was held, sample/event counts, and the final "
+        "player state. Read the JSONL file for frame-level detail (lines have a \"type\": start, "
+        "sample, event, key, stop).",
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "quit_game",
@@ -330,6 +356,35 @@ def tool_launch_game(args):
                              step_mode=args.get("step_mode")))]
 
 
+def tool_start_recording(args):
+    step = {"do": "record_start", "every": int(args.get("every", 1))}
+    if args.get("name"):
+        step["name"] = args["name"]
+    res = bridge_request([step])
+    errors = [e for e in res.get("events", []) if e.get("event") == "error"]
+    if errors:
+        raise RuntimeError(json.dumps(errors))
+    return [text("recording to %s (step_mode=%s)" % (res["recording"]["path"], res.get("step_mode")))]
+
+
+def tool_stop_recording(_args):
+    res = bridge_request([{"do": "record_stop"}])
+    info = res.get("recording") or {}
+    if not info:
+        return [text("no recording was active")]
+    fps = float(info.get("fps") or 60)
+    summary = {
+        "path": info.get("path"),
+        "seconds": info.get("seconds"),
+        "samples": info.get("samples"),
+        "events": info.get("events"),
+        "seconds_per_scene": {k: round(v / fps, 2) for k, v in info.get("scene_frames", {}).items()},
+        "held_seconds": {k: round(v / fps, 2) for k, v in sorted(info.get("held_frames", {}).items())},
+        "final_player": res.get("player"),
+    }
+    return [text(json.dumps(summary))]
+
+
 def tool_quit_game(_args):
     global _sock
     try:
@@ -348,6 +403,8 @@ TOOL_FNS = {
     "eval": tool_eval,
     "reset_level": tool_reset_level,
     "launch_game": tool_launch_game,
+    "start_recording": tool_start_recording,
+    "stop_recording": tool_stop_recording,
     "quit_game": tool_quit_game,
 }
 

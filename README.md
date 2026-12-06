@@ -55,6 +55,7 @@ arg (re-checks GitHub on every start), or run
 | `get_scene_tree` | Node names/types/positions — orientation before writing expressions |
 | `eval` | Evaluate a Godot Expression against the current scene |
 | `reset_level` | Reload the scene fresh |
+| `start_recording` / `stop_recording` | Continuously log state + inputs to JSONL (e.g. while a human plays); summary on stop |
 | `launch_game` / `quit_game` | Lifecycle (all tools auto-launch on demand) |
 
 Game-specific telemetry comes from **watch expressions** rather than code:
@@ -118,6 +119,13 @@ scene, then runs a bridge node that executes step batches in
   sequence (a swing, a chase) over many tool calls without the world drifting
   while it thinks. It uses `SceneTree.paused`, which also stops physics; the
   bridge keeps serving. A pause the game set itself is left alone.
+- **Recording a human playtest**: launch windowed with step mode off, add
+  any `watch` steps you care about, call `start_recording`, and let the
+  person play in the game window. Every frame (or every N) is logged with
+  the held input actions, plus each raw key/gamepad press, to
+  `<tmp>/godot_mcp/<project>/recordings/<name>.jsonl`, flushed as it goes so
+  it can be read live. `stop_recording` returns per-scene time and
+  per-action hold times. Paused (step-mode) frames aren't logged.
 - In 2D, a follow-camera is attached to the player unless the game already has
   a current camera. Screenshots are the previous rendered frame (~16 ms stale).
 - The server verifies the project identity of whatever is on the port, so two
