@@ -113,6 +113,56 @@ class BridgeTest(unittest.TestCase):
         time.sleep(0.5)
         self.assertGreater(self.player_x() - x1, 15, "running again after turning it off")
 
+    # ---- recorder ----
+
+    def read_recording(self, path):
+        with open(path) as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_recording_logs_batches_and_idle_time(self):
+        self.launch()
+        start = self.request([{"do": "record_start", "name": "smoke", "every": 1}])
+        path = start["recording"]["path"]
+        batch = self.request([{"do": "input", "actions": ["ui_right"], "frames": 30}])
+        time.sleep(0.5)  # idle: nobody is driving, as when a human plays
+        info = self.request([{"do": "record_stop"}])["recording"]
+        lines = self.read_recording(path)
+        samples = [l for l in lines if l["type"] == "sample"]
+        self.assertEqual(lines[0]["type"], "start")
+        self.assertEqual(lines[-1]["type"], "stop")
+        self.assertTrue(any("ui_right" in s["input"] for s in samples), "held action recorded")
+        self.assertTrue(any(s["t"] > batch["t"] + 10 for s in samples), "keeps sampling between batches")
+        self.assertFalse(info["active"])
+        self.assertAlmostEqual(info["held_frames"]["ui_right"], 30, delta=2)
+        self.assertGreater(info["seconds"], 0.8)
+
+    def test_recording_captures_raw_key_presses(self):
+        self.launch()
+        path = self.request([{"do": "record_start", "name": "keys"}])["recording"]["path"]
+        self.request([{"do": "input", "keys": ["D"], "frames": 5}])
+        self.request([{"do": "record_stop"}])
+        keys = [l for l in self.read_recording(path) if l["type"] == "key"]
+        self.assertEqual([(k["key"], k["pressed"]) for k in keys], [("D", True), ("D", False)])
+
+    def test_recording_logs_watch_changes_between_batches(self):
+        self.launch()
+        path = self.request([
+            {"do": "watch", "name": "x10", "expr": "int(get_node('Player').position.x / 10)"},
+            {"do": "record_start", "name": "watch"},
+        ])["recording"]["path"]
+        time.sleep(0.6)  # player drifts 36 px: x10 changes a few times with no batch running
+        self.request([{"do": "record_stop"}])
+        changes = [l for l in self.read_recording(path) if l["type"] == "event" and l["event"] == "x10"]
+        self.assertGreaterEqual(len(changes), 3, "watch changes recorded outside batches")
+
+    def test_step_mode_frames_are_not_recorded(self):
+        self.launch(GODOT_MCP_STEP_MODE="1")
+        path = self.request([{"do": "record_start", "name": "frozen"}])["recording"]["path"]
+        time.sleep(0.5)  # frozen: nothing should be sampled
+        self.request([{"do": "wait", "frames": 10}])
+        info = self.request([{"do": "record_stop"}])["recording"]
+        self.assertLessEqual(info["frames"], 12, "only the batch's frames were simulated")
+
     def test_quit_works_in_step_mode(self):
         self.launch(GODOT_MCP_STEP_MODE="1")
         try:

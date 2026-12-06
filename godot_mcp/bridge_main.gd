@@ -32,6 +32,11 @@ extends SceneTree
 ##   {"do":"sample_every", "frames":5}        telemetry stride (default 5)
 ##   {"do":"reset"}                           reload the scene fresh
 ##   {"do":"step_mode", "on":true}            freeze the game between batches
+##   {"do":"record_start", "name":"run1", "every":1}
+##       log player state, watches, held actions and raw key/button presses to
+##       a JSONL file every N frames — continuously, between batches too, so a
+##       human playing in the window gets recorded. Path in result "recording".
+##   {"do":"record_stop"}                     close it; summary in "recording"
 ##   {"do":"quit"}
 ##
 ## Step mode: the game only advances while a batch runs. Between batches the
@@ -113,6 +118,16 @@ class Bridge:
 	# name -> {"expr": Expression, "src": String, "last": Variant, "errored": bool}
 	var _watches: Dictionary = {}
 
+	# Recorder: one JSONL line per sample/event, written outside batches too.
+	const NOISY_ACTION_PREFIXES := ["ui_text", "ui_graph", "ui_filedialog",
+		"ui_colorpicker", "ui_swap", "ui_unicode"]
+	var recordings_dir := ""
+	var _rec: FileAccess = null
+	var _rec_info := {}
+	var _rec_every := 1
+	var _rec_actions: Array = []
+	var _rec_scene := ""
+
 	var _step_mode := false
 	var _frozen := false  # true only while WE paused the tree (never unpause the game's own pause)
 
@@ -132,6 +147,8 @@ class Bridge:
 		var tmp := OS.get_temp_dir() if OS.has_method("get_temp_dir") else "/tmp"
 		shots_dir = tmp.path_join("godot_mcp").path_join(proj.to_snake_case()).path_join("shots")
 		DirAccess.make_dir_recursive_absolute(shots_dir)
+		recordings_dir = shots_dir.get_base_dir().path_join("recordings")
+		DirAccess.make_dir_recursive_absolute(recordings_dir)
 		var err := _server.listen(port, "127.0.0.1")
 		if err != OK:
 			push_error("godot-mcp: cannot listen on port %d (%s) — already running?" % [port, error_string(err)])
@@ -148,6 +165,7 @@ class Bridge:
 			return
 		_ensure_player()
 		_poll_net()
+		_record_tick()
 		if _executing:
 			_tick_watches()
 			if t % _sample_every == 0:
@@ -261,6 +279,7 @@ class Bridge:
 			"project_dir": ProjectSettings.globalize_path("res://"),
 			"scene": scene.scene_file_path if scene != null else "",
 			"step_mode": _step_mode,
+			"recording": _rec_info,
 			"player_node": str(get_tree().current_scene.get_path_to(_player)) if is_instance_valid(_player) else "",
 			"player": _sample(),
 			"events": _events,
@@ -323,6 +342,10 @@ class Bridge:
 					_tree_dump = _dump_tree(int(step.get("depth", 3)))
 				"sample_every":
 					_sample_every = maxi(1, int(step.get("frames", 5)))
+				"record_start":
+					_record_start(str(step.get("name", "")), int(step.get("every", 1)))
+				"record_stop":
+					_record_stop()
 				"step_mode":
 					_step_mode = bool(step.get("on", true))
 					# Takes effect when this batch finishes; turning it off frees
@@ -334,6 +357,7 @@ class Bridge:
 					_frames_left = 2
 					return
 				"quit":
+					_record_stop()
 					_queue.clear()
 					_quit_at = t + 3  # a few frames so the reply flushes before exit
 					_set_frozen(false)
@@ -375,7 +399,10 @@ class Bridge:
 			w["errored"] = false
 			var jv = _jsonable(v)
 			if not _deep_eq(jv, w["last"]):
-				_events.append({"t": t, "event": watch_name, "value": jv})
+				var ev := {"t": t, "event": watch_name, "value": jv}
+				if _executing:
+					_events.append(ev)
+				_record_line("event", ev)
 				w["last"] = jv
 
 	func _do_call(step: Dictionary) -> void:
@@ -446,6 +473,91 @@ class Bridge:
 		for watch_name in _watches:
 			_watches[watch_name]["last"] = "__unset__"
 		_ensure_player()
+
+	# ---- recorder ----
+
+	func _record_start(rec_name: String, every: int) -> void:
+		if _rec != null:
+			_record_stop()
+		if rec_name.is_empty():
+			rec_name = "rec_%s" % Time.get_datetime_string_from_system().replace(":", "-")
+		var path := recordings_dir.path_join(rec_name.validate_filename() + ".jsonl")
+		_rec = FileAccess.open(path, FileAccess.WRITE)
+		if _rec == null:
+			_events.append({"t": t, "event": "error", "detail": "cannot write " + path})
+			return
+		_rec_every = maxi(1, every)
+		_rec_actions = []
+		for a in InputMap.get_actions():
+			var noisy := false
+			for prefix in NOISY_ACTION_PREFIXES:
+				noisy = noisy or str(a).begins_with(prefix)
+			if not noisy:
+				_rec_actions.append(a)
+		_rec_scene = ""
+		_rec_info = {"path": path, "active": true, "start_t": t, "frames": 0,
+			"fps": Engine.physics_ticks_per_second,
+			"samples": 0, "events": 0, "held_frames": {}, "scene_frames": {}}
+		_record_line("start", {"t": t, "project": str(ProjectSettings.get_setting("application/config/name", "")),
+			"every": _rec_every, "time": Time.get_datetime_string_from_system()})
+
+	func _record_stop() -> void:
+		if _rec == null:
+			return
+		_record_line("stop", {"t": t})
+		_rec.close()
+		_rec = null
+		_rec_info["active"] = false
+		_rec_info["seconds"] = snappedf(_rec_info["frames"] / float(Engine.physics_ticks_per_second), 0.01)
+
+	## One sample per `every` simulated frames; frozen (paused) frames are skipped.
+	func _record_tick() -> void:
+		if _rec == null or get_tree().paused:
+			return
+		_rec_info["frames"] += 1
+		var scene := get_tree().current_scene
+		var scene_path := scene.scene_file_path if scene != null else ""
+		if scene_path != _rec_scene:
+			_rec_scene = scene_path
+			_record_line("event", {"t": t, "event": "scene", "value": scene_path})
+		var sf: Dictionary = _rec_info["scene_frames"]
+		sf[scene_path] = sf.get(scene_path, 0) + 1
+		if not _executing:
+			_tick_watches()  # batches tick watches themselves
+		var held := []
+		for a in _rec_actions:
+			if Input.is_action_pressed(a):
+				held.append(str(a))
+				var hf: Dictionary = _rec_info["held_frames"]
+				hf[str(a)] = hf.get(str(a), 0) + 1
+		if t % _rec_every == 0:
+			var s := _sample()
+			s["input"] = held
+			_record_line("sample", s)
+
+	func _record_line(kind: String, data: Dictionary) -> void:
+		if _rec == null:
+			return
+		var line := data.duplicate()
+		line["type"] = kind
+		_rec.store_line(JSON.stringify(line))
+		if kind == "sample":
+			_rec_info["samples"] += 1
+		elif kind == "event" or kind == "key":
+			_rec_info["events"] += 1
+		if _rec_info["samples"] % 30 == 0 or kind != "sample":
+			_rec.flush()  # readable while the session is still running
+
+	## Raw key / gamepad presses (what a human actually pressed, including keys
+	## the game reads via Input.is_key_pressed rather than input actions).
+	func _input(event: InputEvent) -> void:
+		if _rec == null:
+			return
+		if event is InputEventKey and not event.echo:
+			var code: int = event.physical_keycode if event.physical_keycode != 0 else event.keycode
+			_record_line("key", {"t": t, "key": OS.get_keycode_string(code), "pressed": event.pressed})
+		elif event is InputEventJoypadButton:
+			_record_line("key", {"t": t, "key": "joy_%d" % event.button_index, "pressed": event.pressed})
 
 	# ---- step mode ----
 
