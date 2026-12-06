@@ -388,6 +388,10 @@ class Bridge:
 		_watches[watch_name] = {"expr": expr, "src": src, "last": "__unset__", "errored": false}
 
 	func _tick_watches() -> void:
+		# Mid scene change there is briefly no current scene; evaluating then
+		# just spams engine errors into the log. Skip those frames.
+		if get_tree().current_scene == null:
+			return
 		for watch_name in _watches:
 			var w: Dictionary = _watches[watch_name]
 			var v = (w["expr"] as Expression).execute([], get_tree().current_scene)
